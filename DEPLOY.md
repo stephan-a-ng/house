@@ -17,10 +17,29 @@
 | `NEXT_PUBLIC_MAPBOX_TOKEN` | Build-time (public) | `.env.production` baked into Docker image |
 | `GOOGLE_PLACES_KEY` | Runtime (server-only) | Passed via `--set-env-vars` in deploy script |
 
+## Version Tracking
+
+Version is defined in `src/lib/constants.ts` (`APP_VERSION`) and displayed in the panel footer.
+
+**Before every deploy**, increment the version using `major.minor.patch`:
+- `patch` — bug fixes, small tweaks
+- `minor` — new features (e.g., pin color coding, caching)
+- `major` — breaking changes or major redesigns
+
+```bash
+# Current version location
+src/lib/constants.ts → APP_VERSION
+```
+
+After deploying, verify the version appears in the panel footer on the live URL.
+
 ## Deploy
 
 ```bash
+# 1. Increment APP_VERSION in src/lib/constants.ts
+# 2. Run deploy
 ./deploy.sh
+# 3. Verify version in panel footer at the live URL
 ```
 
 ## Local Data Files

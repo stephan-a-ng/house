@@ -18,7 +18,7 @@ export default function HazardLegend({
   if (toggleable.length === 0) return null;
 
   return (
-    <div className="absolute bottom-6 left-4 z-10 rounded-lg bg-white/90 dark:bg-gray-800/90 backdrop-blur shadow-lg border border-gray-200 dark:border-gray-700 max-w-[220px]">
+    <div className="absolute bottom-6 right-4 md:bottom-auto md:top-3 z-10 rounded-lg bg-white/90 dark:bg-gray-800/90 backdrop-blur shadow-lg border border-gray-200 dark:border-gray-700 max-w-[220px]">
       <button
         onClick={() => setCollapsed(!collapsed)}
         className="flex items-center justify-between w-full px-3 py-1.5 text-xs font-semibold text-gray-600 dark:text-gray-300"

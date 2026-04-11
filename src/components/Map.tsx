@@ -31,6 +31,7 @@ export interface MapPin {
   lon: number;
   address: string;
   active: boolean;
+  pinColor?: "red" | "yellow" | "green";
 }
 
 function addHoverListeners(marker: mapboxgl.Marker) {
@@ -95,8 +96,7 @@ export default function Map({
       zoom: BAY_AREA_ZOOM,
     });
 
-    const isMobile = window.innerWidth < 768;
-    const navPosition = isMobile ? "bottom-right" : "top-right";
+    const navPosition = "bottom-right";
     map.addControl(new mapboxgl.NavigationControl(), navPosition);
     map.addControl(
       new mapboxgl.GeolocateControl({
@@ -148,7 +148,15 @@ export default function Map({
     // Add or update markers
     for (const pin of pins) {
       const existing = existingMarkers.get(pin.id);
-      const color = pin.active ? "#1d4ed8" : "#6b7280";
+      const color = pin.active
+        ? "#1d4ed8"
+        : pin.pinColor === "red"
+        ? "#dc2626"
+        : pin.pinColor === "yellow"
+        ? "#ca8a04"
+        : pin.pinColor === "green"
+        ? "#16a34a"
+        : "#6b7280";
 
       if (existing) {
         existing.setLngLat([pin.lon, pin.lat]);

@@ -66,6 +66,8 @@ export interface TrackedHouse {
   archived: boolean;
   addedAt: number;
   updatedAt: number;
+  pinColor?: "red" | "yellow" | "green";
+  hazardResults?: HazardResult[];
 }
 
 export interface CacheEntry<T> {

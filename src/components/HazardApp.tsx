@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import SearchBar from "./SearchBar";
 import HazardPanel from "./HazardPanel";
 import HazardLegend from "./HazardLegend";
@@ -9,6 +9,7 @@ import PipelinePanel from "./PipelinePanel";
 import ImportListings from "./ImportListings";
 import Map, { MapPin } from "./Map";
 import { HazardResult, HistoryEntry, TrackedHouse, PipelineStage } from "@/lib/types";
+import { APP_VERSION } from "@/lib/constants";
 import { getHistory, addHistoryEntry, clearHistory } from "@/lib/history";
 import {
   getTrackedHouses,
@@ -17,6 +18,8 @@ import {
   archiveHouse,
   unarchiveHouse,
   removeHouse,
+  computePinColor,
+  updateHazardData,
 } from "@/lib/pipeline";
 type ActiveTab = "results" | "history" | "pipeline";
 
@@ -31,10 +34,45 @@ export default function HazardApp() {
   const [trackedHouses, setTrackedHouses] = useState<TrackedHouse[]>([]);
   const [activePinId, setActivePinId] = useState<string | null>(null);
   const [panelOpen, setPanelOpen] = useState(false);
+  // Session-level geojson cache — avoids re-fetching map layers for already-visited pins
+  const geoJsonCacheRef = useRef<globalThis.Map<string, HazardResult[]>>(new globalThis.Map());
 
   useEffect(() => {
     setHistory(getHistory());
-    setTrackedHouses(getTrackedHouses());
+    const houses = getTrackedHouses();
+    setTrackedHouses(houses);
+
+    // Backfill any houses that don't yet have hazard data (e.g. added before caching was introduced)
+    const unanalyzed = houses.filter((h) => !h.archived && !h.hazardResults);
+    if (unanalyzed.length === 0) return;
+
+    const BATCH_SIZE = 3;
+    (async () => {
+      for (let i = 0; i < unanalyzed.length; i += BATCH_SIZE) {
+        const batch = unanalyzed.slice(i, i + BATCH_SIZE);
+        await Promise.all(
+          batch.map(async ({ id, lat, lon }) => {
+            try {
+              const [hazRes, roadRes] = await Promise.all([
+                fetch(`/api/hazards?lon=${lon}&lat=${lat}`),
+                fetch(`/api/roads?lon=${lon}&lat=${lat}`),
+              ]);
+              if (!hazRes.ok) return;
+              const hazData = await hazRes.json();
+              const hazardResults: HazardResult[] = hazData.results;
+              if (roadRes.ok) {
+                const roadData = await roadRes.json();
+                if (roadData.result) hazardResults.push(roadData.result);
+              }
+              const pinColor = computePinColor(hazardResults);
+              setTrackedHouses(updateHazardData(id, hazardResults, pinColor));
+            } catch {
+              // Skip — pin stays gray
+            }
+          })
+        );
+      }
+    })();
   }, []);
 
   const handleSearch = useCallback(async (address: string) => {
@@ -102,11 +140,18 @@ export default function HazardApp() {
         geoData.lat,
         geoData.lon
       );
-      setTrackedHouses(updatedHouses);
       const tracked = updatedHouses.find(
         (h) => h.address === geoData.matchedAddress
       );
-      if (tracked) setActivePinId(tracked.id);
+      if (tracked) {
+        setActivePinId(tracked.id);
+        const pinColor = computePinColor(hazardResults);
+        setTrackedHouses(updateHazardData(tracked.id, hazardResults, pinColor));
+        // Cache full geojson results for this session
+        geoJsonCacheRef.current.set(tracked.id, hazardResults);
+      } else {
+        setTrackedHouses(updatedHouses);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Something went wrong");
     } finally {
@@ -161,9 +206,11 @@ export default function HazardApp() {
         getTrackedHouses().map((h) => h.address.toUpperCase())
       );
 
+      // Geocode all listings first (sequential to avoid hammering the API)
+      const toAnalyze: { id: string; lat: number; lon: number }[] = [];
       let added = 0;
+
       for (const listing of listings) {
-        // Geocode each address
         try {
           const geoRes = await fetch(
             `/api/geocode?address=${encodeURIComponent(listing.address)}`
@@ -171,7 +218,6 @@ export default function HazardApp() {
           if (!geoRes.ok) continue;
           const geoData = await geoRes.json();
 
-          // Skip duplicates
           if (existing.has(geoData.matchedAddress.toUpperCase())) continue;
 
           const updated = addTrackedHouse(
@@ -182,6 +228,13 @@ export default function HazardApp() {
           setTrackedHouses(updated);
           existing.add(geoData.matchedAddress.toUpperCase());
           added++;
+
+          const tracked = updated.find(
+            (h) => h.address === geoData.matchedAddress
+          );
+          if (tracked) {
+            toAnalyze.push({ id: tracked.id, lat: geoData.lat, lon: geoData.lon });
+          }
         } catch {
           // Skip failed geocodes
         }
@@ -189,6 +242,33 @@ export default function HazardApp() {
 
       if (added > 0) {
         setActiveTab("pipeline");
+      }
+
+      // Analyze in batches of 3 concurrently
+      const BATCH_SIZE = 3;
+      for (let i = 0; i < toAnalyze.length; i += BATCH_SIZE) {
+        const batch = toAnalyze.slice(i, i + BATCH_SIZE);
+        await Promise.all(
+          batch.map(async ({ id, lat, lon }) => {
+            try {
+              const [hazRes, roadRes] = await Promise.all([
+                fetch(`/api/hazards?lon=${lon}&lat=${lat}`),
+                fetch(`/api/roads?lon=${lon}&lat=${lat}`),
+              ]);
+              if (!hazRes.ok) return;
+              const hazData = await hazRes.json();
+              const hazardResults: HazardResult[] = hazData.results;
+              if (roadRes.ok) {
+                const roadData = await roadRes.json();
+                if (roadData.result) hazardResults.push(roadData.result);
+              }
+              const pinColor = computePinColor(hazardResults);
+              setTrackedHouses(updateHazardData(id, hazardResults, pinColor));
+            } catch {
+              // Skip failed analyses — pin stays gray
+            }
+          })
+        );
       }
     },
     []
@@ -206,8 +286,53 @@ export default function HazardApp() {
     (id: string) => {
       const house = trackedHouses.find((h) => h.id === id);
       if (!house) return;
-      setActivePinId(house.id);
-      handleSearch(house.address);
+
+      if (house.hazardResults) {
+        // Restore panel instantly from cache (geojson stripped for storage)
+        setActivePinId(house.id);
+        setMatchedAddress(house.address);
+        setResults(house.hazardResults);
+        setVisibleLayers(new Set());
+        setActiveTab("results");
+        setPanelOpen(true);
+        setError(null);
+
+        // Serve map layers from session cache if available, otherwise fetch once
+        const cached = geoJsonCacheRef.current.get(house.id);
+        if (cached) {
+          setResults(cached);
+          setVisibleLayers(
+            new Set(cached.filter((r) => r.geojson !== null).map((r) => r.id))
+          );
+        } else {
+          (async () => {
+            try {
+              const [hazRes, roadRes] = await Promise.all([
+                fetch(`/api/hazards?lon=${house.lon}&lat=${house.lat}`),
+                fetch(`/api/roads?lon=${house.lon}&lat=${house.lat}`),
+              ]);
+              if (!hazRes.ok) return;
+              const hazData = await hazRes.json();
+              const full: HazardResult[] = hazData.results;
+              if (roadRes.ok) {
+                const roadData = await roadRes.json();
+                if (roadData.result) full.push(roadData.result);
+              }
+              geoJsonCacheRef.current.set(house.id, full);
+              setResults(full);
+              setVisibleLayers(
+                new Set(full.filter((r) => r.geojson !== null).map((r) => r.id))
+              );
+            } catch {
+              // Map layers just won't render — panel data is already shown
+            }
+          })();
+        }
+      } else {
+        // First time — run full analysis
+        setActivePinId(house.id);
+        handleSearch(house.address);
+      }
     },
     [trackedHouses, handleSearch]
   );
@@ -220,6 +345,7 @@ export default function HazardApp() {
       lon: h.lon,
       address: h.address,
       active: h.id === activePinId,
+      pinColor: h.pinColor,
     }));
 
   /* Shared panel content */
@@ -269,6 +395,11 @@ export default function HazardApp() {
         </button>
       </div>
 
+      {/* Version footer */}
+      <div className="shrink-0 px-4 py-1.5 text-right text-xs text-gray-300 dark:text-gray-600 select-none">
+        v{APP_VERSION}
+      </div>
+
       {/* Scrollable content */}
       <div className="flex-1 overflow-y-auto overscroll-contain p-4">
         {activeTab === "results" && (
@@ -300,7 +431,23 @@ export default function HazardApp() {
             )}
 
             {!loading && results.length > 0 && (
-              <HazardPanel results={results} matchedAddress={matchedAddress} />
+              <>
+                <HazardPanel results={results} matchedAddress={matchedAddress} />
+                {activePinId && (
+                  <button
+                    onClick={() => {
+                      handleRemoveHouse(activePinId);
+                      setResults([]);
+                      setMatchedAddress("");
+                      setActivePinId(null);
+                      setVisibleLayers(new Set());
+                    }}
+                    className="mt-2 w-full rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-4 py-2 text-sm font-medium text-gray-500 dark:text-gray-400 hover:bg-red-50 hover:border-red-200 hover:text-red-600 dark:hover:bg-red-900/20 dark:hover:border-red-800 dark:hover:text-red-400 transition-colors"
+                  >
+                    Pass on this property
+                  </button>
+                )}
+              </>
             )}
           </>
         )}
@@ -342,12 +489,11 @@ export default function HazardApp() {
         onPinClick={handlePinClick}
       />
 
-      {/* Top bar: hamburger + search */}
-      <div className="absolute top-3 left-3 right-3 z-20 flex items-center gap-2">
-        {/* Panel toggle button */}
+      {/* Hamburger button - always top-left */}
+      <div className="absolute top-3 left-3 z-20">
         <button
           onClick={() => setPanelOpen(!panelOpen)}
-          className="shrink-0 flex items-center justify-center h-10 w-10 rounded-lg bg-white dark:bg-gray-800 shadow-lg border border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors"
+          className="flex items-center justify-center h-10 w-10 rounded-lg bg-white dark:bg-gray-800 shadow-lg border border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors"
           title={panelOpen ? "Close panel" : "Open panel"}
         >
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5">
@@ -358,9 +504,11 @@ export default function HazardApp() {
             )}
           </svg>
         </button>
+      </div>
 
-        {/* Search bar - fills remaining space */}
-        <div className="flex-1 min-w-0 max-w-lg">
+      {/* Search bar - right of hamburger on mobile, centered on desktop */}
+      <div className="absolute top-3 md:top-6 z-20 left-14 right-3 md:left-0 md:right-0 md:flex md:justify-center md:pointer-events-none md:px-3">
+        <div className="w-full md:max-w-lg md:pointer-events-auto">
           <SearchBar onSearch={handleSearch} loading={loading} />
         </div>
       </div>
@@ -398,8 +546,8 @@ export default function HazardApp() {
         />
       )}
 
-      {/* Layer legend */}
-      <div className={`hidden md:block transition-all duration-300 ${panelOpen ? "ml-80" : "ml-0"}`}>
+      {/* Layer legend — bottom-right, hidden on mobile when panel is open */}
+      <div className={`hidden md:block`}>
         <HazardLegend results={results} visibleLayers={visibleLayers} onToggleLayer={handleToggleLayer} />
       </div>
       {!panelOpen && (
