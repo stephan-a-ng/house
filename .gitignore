@@ -33,6 +33,13 @@ yarn-error.log*
 # env files (can opt-in for committing if needed)
 .env*
 
+# playwright
+.playwright-mcp/
+*.png
+
+# scraper node_modules
+services/scraper/node_modules
+
 # vercel
 .vercel
 

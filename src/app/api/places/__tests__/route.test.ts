@@ -19,19 +19,20 @@ describe("GET /api/places", () => {
     expect(data.predictions).toEqual([]);
   });
 
-  it("returns descriptions and strips place_id for valid input", async () => {
+  it("returns descriptions from new Places API for valid input", async () => {
     const mockResponse = {
-      status: "OK",
-      predictions: [
+      suggestions: [
         {
-          description: "100 Main St, Los Angeles, CA, USA",
-          place_id: "ChIJ_secret_id_1",
-          terms: [],
+          placePrediction: {
+            placeId: "ChIJ_secret_id_1",
+            text: { text: "100 Main St, Los Angeles, CA, USA" },
+          },
         },
         {
-          description: "100 Main Ave, San Francisco, CA, USA",
-          place_id: "ChIJ_secret_id_2",
-          terms: [],
+          placePrediction: {
+            placeId: "ChIJ_secret_id_2",
+            text: { text: "100 Main Ave, San Francisco, CA, USA" },
+          },
         },
       ],
     };
@@ -51,8 +52,8 @@ describe("GET /api/places", () => {
     expect(data.predictions[0].description).toBe(
       "100 Main St, Los Angeles, CA, USA"
     );
-    // place_id should not be present
-    expect(data.predictions[0]).not.toHaveProperty("place_id");
+    // placeId should not be present
+    expect(data.predictions[0]).not.toHaveProperty("placeId");
   });
 
   it("returns 503 when API key is not configured", async () => {

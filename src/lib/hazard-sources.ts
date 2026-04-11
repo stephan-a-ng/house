@@ -1,60 +1,32 @@
 import { HazardSourceConfig, RiskLevel } from "./types";
+import pointToLineDistance from "@turf/point-to-line-distance";
+import booleanPointInPolygon from "@turf/boolean-point-in-polygon";
 
-export function classifyFaultDistance(features: GeoJSON.Feature[]): {
-  risk: RiskLevel;
-  description: string;
-  detail: string;
-} {
-  if (features.length === 0) {
-    return {
-      risk: "none",
-      description: "No faults within 5 km",
-      detail: "",
-    };
+function getFaultName(f: GeoJSON.Feature): string {
+  const candidates = [
+    f.properties?.FLT_NAME,
+    f.properties?.ZN_NAME,
+    f.properties?.Name,
+    f.properties?.FAULT_NAME,
+    f.properties?.fault_name,
+    f.properties?.FaultName,
+    f.properties?.NAME,
+  ];
+  for (const name of candidates) {
+    if (name && String(name).toLowerCase() !== "unnamed") return String(name);
   }
-  const names = features
-    .map(
-      (f) =>
-        f.properties?.fault_name ||
-        f.properties?.FaultName ||
-        f.properties?.NAME ||
-        "Unknown fault"
-    )
-    .filter((v, i, a) => a.indexOf(v) === i);
-  return {
-    risk: "high",
-    description: `Near ${names.join(", ")}`,
-    detail: `${features.length} fault segment(s) within 5 km buffer`,
-  };
+  return "Unknown fault";
 }
 
-export function classifyCGSFaults(features: GeoJSON.Feature[]): {
-  risk: RiskLevel;
-  description: string;
-  detail: string;
-} {
-  if (features.length === 0) {
-    return {
-      risk: "none",
-      description: "No mapped fault activity nearby",
-      detail: "",
-    };
-  }
-  const names = features
-    .map(
-      (f) =>
-        f.properties?.Name ||
-        f.properties?.FAULT_NAME ||
-        f.properties?.fault_name ||
-        "Unknown fault"
-    )
-    .filter((v, i, a) => a.indexOf(v) === i)
-    .slice(0, 5);
+function fallbackClassifyFaults(
+  features: GeoJSON.Feature[],
+  names: string[]
+): { risk: RiskLevel; description: string; detail: string } {
   const hasHistoric = features.some((f) => {
     const age = String(
-      f.properties?.AGE_GROUP || f.properties?.age_group || ""
+      f.properties?.AGE_GROUP || f.properties?.age_group || f.properties?.FLT_AGE || ""
     ).toLowerCase();
-    return age.includes("historic") || age.includes("holocene");
+    return age.includes("historic") || age.includes("holocene") || age === "his" || age === "hol";
   });
   return {
     risk: hasHistoric ? "very-high" : "high",
@@ -65,18 +37,123 @@ export function classifyCGSFaults(features: GeoJSON.Feature[]): {
   };
 }
 
+export function classifyFaults(
+  features: GeoJSON.Feature[],
+  lon?: number,
+  lat?: number
+): {
+  risk: RiskLevel;
+  description: string;
+  detail: string;
+} {
+  if (features.length === 0) {
+    return {
+      risk: "none",
+      description: "No mapped faults nearby",
+      detail: "",
+    };
+  }
+
+  const names = features
+    .map(getFaultName)
+    .filter((v, i, a) => a.indexOf(v) === i)
+    .slice(0, 5);
+
+  if (lon === undefined || lat === undefined) {
+    return fallbackClassifyFaults(features, names);
+  }
+
+  const point: GeoJSON.Feature<GeoJSON.Point> = {
+    type: "Feature",
+    properties: {},
+    geometry: { type: "Point", coordinates: [lon, lat] },
+  };
+
+  let minDistMiles = Infinity;
+  let closestFaultName = names[0] || "Unknown fault";
+
+  for (const f of features) {
+    if (!f.geometry) continue;
+
+    if (f.geometry.type === "LineString") {
+      const dist = pointToLineDistance(
+        point,
+        f as GeoJSON.Feature<GeoJSON.LineString>,
+        { units: "miles" }
+      );
+      if (dist < minDistMiles) {
+        minDistMiles = dist;
+        closestFaultName = getFaultName(f);
+      }
+    } else if (f.geometry.type === "MultiLineString") {
+      const multi = f.geometry as GeoJSON.MultiLineString;
+      for (const coords of multi.coordinates) {
+        const line: GeoJSON.Feature<GeoJSON.LineString> = {
+          type: "Feature",
+          properties: {},
+          geometry: { type: "LineString", coordinates: coords },
+        };
+        const dist = pointToLineDistance(point, line, { units: "miles" });
+        if (dist < minDistMiles) {
+          minDistMiles = dist;
+          closestFaultName = getFaultName(f);
+        }
+      }
+    }
+  }
+
+  // No line geometries found - fall back to presence-based
+  if (minDistMiles === Infinity) {
+    return fallbackClassifyFaults(features, names);
+  }
+
+  const distStr =
+    minDistMiles < 0.1 ? "< 0.1" : minDistMiles.toFixed(1);
+
+  if (minDistMiles < 0.1) {
+    return {
+      risk: "very-high",
+      description: `High risk of shearing — ${closestFaultName}`,
+      detail: `~${distStr} mi from fault trace`,
+    };
+  }
+  if (minDistMiles < 0.2) {
+    return {
+      risk: "high",
+      description: `Seismic retrofit likely required — ${closestFaultName}`,
+      detail: `~${distStr} mi from fault trace`,
+    };
+  }
+  if (minDistMiles < 1.0) {
+    return {
+      risk: "moderate",
+      description: `~${distStr} mi from ${closestFaultName}`,
+      detail: "",
+    };
+  }
+  return {
+    risk: "low",
+    description: `~${distStr} mi from ${closestFaultName}`,
+    detail: "",
+  };
+}
+
 export function classifyLandslide(features: GeoJSON.Feature[]): {
   risk: RiskLevel;
   description: string;
   detail: string;
 } {
   if (features.length === 0) {
-    return { risk: "none", description: "No landslide susceptibility data", detail: "" };
+    return { risk: "none", description: "No landslide data available", detail: "" };
   }
   // Pixel values from the raster: 0 = unmapped/low, III(3) through X(10) = increasing susceptibility
   const pixelValues = features
     .map((f) => {
-      const v = f.properties?.pixelValue ?? f.properties?.Pixel_Value ?? "0";
+      const v = f.properties?.pixelValue
+        ?? f.properties?.Pixel_Value
+        ?? f.properties?.["Raster.Value"]
+        ?? f.properties?.["UniqueValue.Pixel Value"]
+        ?? "0";
       return parseInt(String(v), 10);
     })
     .filter((v) => !isNaN(v));
@@ -85,39 +162,43 @@ export function classifyLandslide(features: GeoJSON.Feature[]): {
   if (maxVal <= 0) {
     return {
       risk: "none",
-      description: "Low landslide susceptibility",
+      description: "Low risk of landslides",
       detail: "",
     };
   }
   if (maxVal <= 4) {
     return {
       risk: "low",
-      description: "Low landslide susceptibility",
-      detail: `Susceptibility class: ${maxVal}`,
+      description: "Low risk of landslides",
+      detail: "",
     };
   }
   if (maxVal <= 6) {
     return {
       risk: "moderate",
-      description: "Moderate landslide susceptibility",
-      detail: `Susceptibility class: ${maxVal}`,
+      description: "Moderate risk of landslides",
+      detail: "",
     };
   }
   if (maxVal <= 8) {
     return {
       risk: "high",
-      description: "High landslide susceptibility",
-      detail: `Susceptibility class: ${maxVal}`,
+      description: "High risk of landslides",
+      detail: "",
     };
   }
   return {
     risk: "very-high",
-    description: "Very high landslide susceptibility",
-    detail: `Susceptibility class: ${maxVal}`,
+    description: "Very high risk of landslides",
+    detail: "",
   };
 }
 
-export function classifyFireSeverity(features: GeoJSON.Feature[]): {
+export function classifyFireSeverity(
+  features: GeoJSON.Feature[],
+  lon?: number,
+  lat?: number
+): {
   risk: RiskLevel;
   description: string;
   detail: string;
@@ -129,7 +210,37 @@ export function classifyFireSeverity(features: GeoJSON.Feature[]): {
       detail: "",
     };
   }
-  const severities = features.map(
+
+  // When coordinates are provided, filter to only zones containing the point
+  let effectiveFeatures = features;
+  if (lon !== undefined && lat !== undefined) {
+    const point: GeoJSON.Feature<GeoJSON.Point> = {
+      type: "Feature",
+      properties: {},
+      geometry: { type: "Point", coordinates: [lon, lat] },
+    };
+
+    effectiveFeatures = features.filter((f) => {
+      if (!f.geometry) return false;
+      if (f.geometry.type === "Polygon" || f.geometry.type === "MultiPolygon") {
+        return booleanPointInPolygon(
+          point,
+          f as GeoJSON.Feature<GeoJSON.Polygon | GeoJSON.MultiPolygon>
+        );
+      }
+      return false;
+    });
+
+    if (effectiveFeatures.length === 0) {
+      return {
+        risk: "none",
+        description: "Not in a fire hazard severity zone",
+        detail: "Fire zones exist nearby but do not include this address",
+      };
+    }
+  }
+
+  const severities = effectiveFeatures.map(
     (f) =>
       f.properties?.HAZ_CLASS ||
       f.properties?.FHSZ ||
@@ -164,10 +275,19 @@ export function classifyFireSeverity(features: GeoJSON.Feature[]): {
     "very-high": "Very High",
   };
 
+  // Treat "low" fire severity as effectively no risk
+  if (maxSeverity === "low") {
+    return {
+      risk: "none",
+      description: "Not in a significant fire hazard zone",
+      detail: "",
+    };
+  }
+
   return {
     risk: maxSeverity,
     description: `${labels[maxSeverity]} Fire Hazard Severity Zone`,
-    detail: `${features.length} zone(s) identified at this location`,
+    detail: `${effectiveFeatures.length} zone(s) identified at this location`,
   };
 }
 
@@ -206,6 +326,61 @@ export function classifyFireThreat(features: GeoJSON.Feature[]): {
     risk: "very-high",
     description: "Very high fire threat",
     detail: `Threat level: ${maxThreat}/5`,
+  };
+}
+
+export const LIQ_TO_RISK: Record<string, RiskLevel> = {
+  VH: "very-high",
+  H: "high",
+  M: "moderate",
+  L: "low",
+  VL: "none",
+};
+
+const LIQ_LABELS: Record<string, string> = {
+  VH: "Very High",
+  H: "High",
+  M: "Moderate",
+  L: "Low",
+  VL: "Very Low",
+};
+
+const RISK_ORDER: RiskLevel[] = ["none", "low", "moderate", "high", "very-high"];
+
+export function classifyLiquefaction(features: GeoJSON.Feature[]): {
+  risk: RiskLevel;
+  description: string;
+  detail: string;
+} {
+  if (features.length === 0) {
+    return { risk: "none", description: "Not in a mapped liquefaction zone", detail: "" };
+  }
+
+  // If no features have a LIQ field, fall back to legacy binary classification
+  if (!features.some((f) => f.properties?.LIQ)) {
+    return {
+      risk: "high",
+      description: "In a liquefaction zone",
+      detail: `${features.length} liquefaction zone(s) at this location`,
+    };
+  }
+
+  let maxRisk: RiskLevel = "none";
+  let maxLiq = "";
+  for (const f of features) {
+    const liq = String(f.properties?.LIQ ?? "");
+    const risk = LIQ_TO_RISK[liq] ?? "high";
+    if (RISK_ORDER.indexOf(risk) > RISK_ORDER.indexOf(maxRisk)) {
+      maxRisk = risk;
+      maxLiq = liq;
+    }
+  }
+
+  const label = LIQ_LABELS[maxLiq] || "Very Low";
+  return {
+    risk: maxRisk,
+    description: `${label} liquefaction susceptibility`,
+    detail: `${features.length} liquefaction zone(s) at this location`,
   };
 }
 
@@ -273,73 +448,83 @@ export function classifyFlood(features: GeoJSON.Feature[]): {
   };
 }
 
+export function classifyLandslideZones(features: GeoJSON.Feature[]): {
+  risk: RiskLevel;
+  description: string;
+  detail: string;
+} {
+  if (features.length === 0) {
+    return { risk: "none", description: "Not in an earthquake landslide zone", detail: "" };
+  }
+  return {
+    risk: "high",
+    description: "Earthquakes may trigger landslides here",
+    detail: "",
+  };
+}
+
+export const LIQUEFACTION_COLOR_BY_RISK: Record<string, string> = {
+  "very-high": "#dc2626",
+  high: "#f97316",
+  moderate: "#eab308",
+  low: "#22c55e",
+  none: "#86efac",
+};
+
+export const LIQUEFACTION_CONFIG = {
+  id: "liquefaction",
+  name: "Liquefaction Zones",
+  category: "seismic" as const,
+  color: "#f87171",
+  colorByRisk: LIQUEFACTION_COLOR_BY_RISK,
+};
+
+export const LANDSLIDE_ZONES_CONFIG = {
+  id: "landslide-zones",
+  name: "Earthquake Landslide Risk",
+  category: "seismic" as const,
+  color: "#dc2626",
+};
+
 export const HAZARD_SOURCES: HazardSourceConfig[] = [
   // === SEISMIC ===
   {
-    id: "usgs-faults",
-    name: "USGS Quaternary Faults",
-    category: "seismic",
-    url: "https://earthquake.usgs.gov/arcgis/rest/services/haz/Qfaults/MapServer/4/query",
-    color: "#dc2626",
-    queryType: "buffer",
-    bufferMeters: 5000,
-    extractRisk: classifyFaultDistance,
-  },
-  {
-    id: "cgs-faults",
-    name: "CGS Fault Activity Map",
+    id: "faults",
+    name: "Fault Zones",
     category: "seismic",
     url: "https://gis.conservation.ca.gov/server/rest/services/CGS/FAM_QFaults/MapServer/0/query",
-    color: "#ef4444",
+    color: "#7c3aed",
     queryType: "envelope",
     bufferMeters: 5000,
-    extractRisk: classifyCGSFaults,
+    extractRisk: classifyFaults,
   },
   {
     id: "landslide",
-    name: "Landslide Susceptibility",
+    name: "Landslide Risk",
     category: "seismic",
     url: "https://gis.conservation.ca.gov/server/rest/services/CGS/MS58_LandslideSusceptibility_Classes/MapServer/0/query",
-    color: "#ea580c",
+    color: "#b91c1c",
     queryType: "identify",
     extractRisk: classifyLandslide,
   },
   // === FIRE ===
   {
-    id: "fire-sra",
-    name: "Fire Severity (SRA)",
+    id: "fire-fhsz",
+    name: "Fire Hazard Severity Zones",
     category: "fire",
-    url: "https://services.gis.ca.gov/arcgis/rest/services/Environment/Fire_Severity_Zones/MapServer/0/query",
-    color: "#ea580c",
-    queryType: "point",
+    url: "https://services1.arcgis.com/jUJYIo9tSA7EHvfZ/arcgis/rest/services/FHSZSRA_23_3/FeatureServer/0/query",
+    urls: [
+      "https://services1.arcgis.com/jUJYIo9tSA7EHvfZ/arcgis/rest/services/FHSZSRA_23_3/FeatureServer/0/query",
+      "https://services1.arcgis.com/jUJYIo9tSA7EHvfZ/arcgis/rest/services/FHSALRA25_v1_All/FeatureServer/0/query",
+    ],
+    color: "#eab308",
+    colorByRisk: {
+      "very-high": "#dc2626",
+      high: "#f97316",
+    },
+    queryType: "envelope",
+    bufferMeters: 5000,
     extractRisk: classifyFireSeverity,
-  },
-  {
-    id: "fire-lra",
-    name: "Fire Severity (LRA)",
-    category: "fire",
-    url: "https://services.gis.ca.gov/arcgis/rest/services/Environment/Fire_Severity_Zones/MapServer/1/query",
-    color: "#dc2626",
-    queryType: "point",
-    extractRisk: classifyFireSeverity,
-  },
-  {
-    id: "fire-fhsz-2024",
-    name: "FHSZ 2024",
-    category: "fire",
-    url: "https://services1.arcgis.com/jUJYIo9tSA7EHvfZ/arcgis/rest/services/fhsz24_5/FeatureServer/0/query",
-    color: "#b91c1c",
-    queryType: "point",
-    extractRisk: classifyFireSeverity,
-  },
-  {
-    id: "fire-threat",
-    name: "CAL FIRE Threat",
-    category: "fire",
-    url: "https://egis.fire.ca.gov/arcgis/rest/services/FRAP/FireThreat/MapServer/0/query",
-    color: "#f97316",
-    queryType: "identify",
-    extractRisk: classifyFireThreat,
   },
   // === FLOOD ===
   {
@@ -367,6 +552,7 @@ export const HAZARD_SOURCES: HazardSourceConfig[] = [
     url: "https://msc.fema.gov/arcgis/rest/services/NFHL_Print/NFHLQuery/MapServer/28/query",
     color: "#1d4ed8",
     queryType: "point",
+    format: "json",
     extractRisk: classifyFlood,
   },
 ];

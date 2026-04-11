@@ -1,6 +1,6 @@
 export type RiskLevel = "none" | "low" | "moderate" | "high" | "very-high";
 
-export type HazardCategory = "seismic" | "fire" | "flood";
+export type HazardCategory = "seismic" | "fire" | "flood" | "proximity";
 
 export interface GeocodedAddress {
   lat: number;
@@ -25,14 +25,47 @@ export interface HazardSourceConfig {
   name: string;
   category: HazardCategory;
   url: string;
+  urls?: string[];
   color: string;
+  colorByRisk?: Partial<Record<RiskLevel, string>>;
   queryType: "point" | "buffer" | "envelope" | "identify";
   bufferMeters?: number;
-  extractRisk: (features: GeoJSON.Feature[]) => {
+  format?: "geojson" | "json";
+  extractRisk: (features: GeoJSON.Feature[], lon?: number, lat?: number) => {
     risk: RiskLevel;
     description: string;
     detail: string;
   };
+}
+
+export interface HistoryEntry {
+  address: string;
+  lat: number;
+  lon: number;
+  timestamp: number;
+  hazardCount: number;
+}
+
+export type PipelineStage =
+  | "todo"
+  | "hazard-inspection"
+  | "remote-inspection"
+  | "disclosure-request"
+  | "disclosure-review"
+  | "house-tour"
+  | "patricia-tour"
+  | "manual-disclosure-review"
+  | "submit-offer";
+
+export interface TrackedHouse {
+  id: string;
+  address: string;
+  lat: number;
+  lon: number;
+  stage: PipelineStage;
+  archived: boolean;
+  addedAt: number;
+  updatedAt: number;
 }
 
 export interface CacheEntry<T> {

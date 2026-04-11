@@ -3,8 +3,14 @@ import { createLogger } from "@/lib/logger";
 
 const log = createLogger("api/places");
 
-const GOOGLE_PLACES_URL =
-  "https://maps.googleapis.com/maps/api/place/autocomplete/json";
+const PLACES_AUTOCOMPLETE_URL =
+  "https://places.googleapis.com/v1/places:autocomplete";
+
+interface PlacePrediction {
+  placePrediction?: {
+    text?: { text?: string };
+  };
+}
 
 export async function GET(request: NextRequest) {
   const input = request.nextUrl.searchParams.get("input") ?? "";
@@ -25,33 +31,32 @@ export async function GET(request: NextRequest) {
   log.info("Places autocomplete request", { input });
 
   try {
-    const params = new URLSearchParams({
-      input,
-      key: apiKey,
-      types: "address",
-      components: "country:us",
-    });
-
-    const response = await fetch(`${GOOGLE_PLACES_URL}?${params}`, {
+    const response = await fetch(PLACES_AUTOCOMPLETE_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": apiKey,
+      },
+      body: JSON.stringify({
+        input,
+        includedRegionCodes: ["us"],
+        includedPrimaryTypes: ["street_address", "subpremise", "premise"],
+      }),
       signal: AbortSignal.timeout(5000),
     });
 
     if (!response.ok) {
-      throw new Error(`Google API returned ${response.status}`);
+      const errorBody = await response.text();
+      throw new Error(`Google API returned ${response.status}: ${errorBody}`);
     }
 
     const data = await response.json();
+    const suggestions: PlacePrediction[] = data.suggestions || [];
 
-    if (data.status !== "OK" && data.status !== "ZERO_RESULTS") {
-      log.warn("Google Places API error", { status: data.status, error: data.error_message });
-      return NextResponse.json({ predictions: [] });
-    }
-
-    const predictions = (data.predictions || []).map(
-      (p: { description: string }) => ({
-        description: p.description,
-      })
-    );
+    const predictions = suggestions
+      .map((s) => s.placePrediction?.text?.text)
+      .filter((text): text is string => !!text)
+      .map((description) => ({ description }));
 
     log.info("Places results", { count: predictions.length });
 

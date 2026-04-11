@@ -10,10 +10,11 @@ function buildQueryParams(
   lon: number,
   lat: number
 ): URLSearchParams {
+  const format = source.format ?? "geojson";
   const params: Record<string, string> = {
-    f: "geojson",
+    f: format,
     outFields: "*",
-    returnGeometry: "true",
+    returnGeometry: format === "json" ? "false" : "true",
     inSR: "4326",
     outSR: "4326",
   };
@@ -91,14 +92,18 @@ async function queryIdentifyEndpoint(
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (r: any) => ({
         type: "Feature" as const,
-        properties: { ...r.attributes, pixelValue: r.value },
+        properties: {
+          ...r.attributes,
+          pixelValue: r.value ?? r.attributes?.["Raster.Value"] ?? r.attributes?.["UniqueValue.Pixel Value"],
+        },
         geometry: null,
       })
     );
 
     log.info(`${source.id} identify results`, { featureCount: features.length });
 
-    const { risk, description, detail } = source.extractRisk(features);
+    const { risk, description, detail } = source.extractRisk(features, lon, lat);
+    const color = source.colorByRisk?.[risk] ?? source.color;
     return {
       id: source.id,
       name: source.name,
@@ -106,7 +111,7 @@ async function queryIdentifyEndpoint(
       risk,
       description,
       detail,
-      color: source.color,
+      color,
       geojson: null,
     };
   } catch (err) {
@@ -140,30 +145,68 @@ export async function queryHazardEndpoint(
 
   try {
     const params = buildQueryParams(source, lon, lat);
-    const url = `${source.url}?${params}`;
+    const endpointUrls = source.urls ?? [source.url];
 
-    const geojson = await log.time(`query ${source.id}`, async () => {
-      const response = await fetchFn(url, {
-        signal: AbortSignal.timeout(QUERY_TIMEOUT),
-      });
-
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
+    const allFeatures = await log.time(`query ${source.id}`, async () => {
+      const outcomes = await Promise.allSettled(
+        endpointUrls.map(async (baseUrl) => {
+          const response = await fetchFn(`${baseUrl}?${params}`, {
+            signal: AbortSignal.timeout(QUERY_TIMEOUT),
+          });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const json = await response.json();
+          if (json.error) throw new Error(json.error.message || "ArcGIS query error");
+          const raw = json.features || [];
+          // Esri JSON format returns {attributes: {...}} instead of GeoJSON {properties: {...}}
+          if (source.format === "json") {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            return raw.map((f: any) => ({
+              type: "Feature" as const,
+              properties: f.attributes ?? f.properties ?? {},
+              geometry: f.geometry ?? null,
+            })) as GeoJSON.Feature[];
+          }
+          return raw as GeoJSON.Feature[];
+        })
+      );
+      const succeeded: GeoJSON.Feature[][] = [];
+      for (const outcome of outcomes) {
+        if (outcome.status === "fulfilled") {
+          succeeded.push(outcome.value);
+        } else {
+          log.error(`${source.id} endpoint failed`, { error: outcome.reason?.message });
+        }
       }
-
-      const json = await response.json();
-
-      if (json.error) {
-        throw new Error(json.error.message || "ArcGIS query error");
+      if (succeeded.length === 0) {
+        throw new Error(
+          (outcomes[0] as PromiseRejectedResult).reason?.message || "All endpoints failed"
+        );
       }
-
-      return json;
+      return succeeded.flat();
     });
 
-    const features: GeoJSON.Feature[] = geojson.features || [];
+    const features: GeoJSON.Feature[] = allFeatures;
     log.info(`${source.id} query results`, { featureCount: features.length });
 
-    const { risk, description, detail } = source.extractRisk(features);
+    const { risk, description, detail } = source.extractRisk(features, lon, lat);
+    const color = source.colorByRisk?.[risk] ?? source.color;
+
+    // Stamp per-feature colors for data-driven map styling
+    // Filter out moderate (yellow) fire features — only show high/very-high
+    if (source.colorByRisk) {
+      const styledFeatures: GeoJSON.Feature[] = [];
+      for (const feature of features) {
+        const { risk: featureRisk } = source.extractRisk([feature]);
+        if (featureRisk === "moderate" || featureRisk === "low") continue;
+        feature.properties = {
+          ...feature.properties,
+          _color: source.colorByRisk[featureRisk] ?? source.color,
+        };
+        styledFeatures.push(feature);
+      }
+      features.length = 0;
+      features.push(...styledFeatures);
+    }
 
     return {
       id: source.id,
@@ -172,7 +215,7 @@ export async function queryHazardEndpoint(
       risk,
       description,
       detail,
-      color: source.color,
+      color,
       geojson:
         features.length > 0
           ? { type: "FeatureCollection", features }

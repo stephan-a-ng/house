@@ -11,6 +11,43 @@ export function makeFeature(
   };
 }
 
+export function makeLineFeature(
+  properties: Record<string, unknown>,
+  coordinates: [number, number][] = [
+    [-118.26, 34.05],
+    [-118.24, 34.05],
+  ]
+): GeoJSON.Feature<GeoJSON.LineString> {
+  return {
+    type: "Feature",
+    properties,
+    geometry: { type: "LineString", coordinates },
+  };
+}
+
+export function makePolygonFeature(
+  properties: Record<string, unknown>,
+  bbox: [number, number, number, number] = [-118.26, 34.04, -118.24, 34.06]
+): GeoJSON.Feature<GeoJSON.Polygon> {
+  const [xmin, ymin, xmax, ymax] = bbox;
+  return {
+    type: "Feature",
+    properties,
+    geometry: {
+      type: "Polygon",
+      coordinates: [
+        [
+          [xmin, ymin],
+          [xmax, ymin],
+          [xmax, ymax],
+          [xmin, ymax],
+          [xmin, ymin],
+        ],
+      ],
+    },
+  };
+}
+
 export const faultFeatures: GeoJSON.Feature[] = [
   makeFeature({ fault_name: "San Andreas", FaultName: "San Andreas" }),
   makeFeature({ fault_name: "San Andreas", FaultName: "San Andreas" }),
@@ -77,5 +114,18 @@ export const floodHighFeatures: GeoJSON.Feature[] = [
 export const floodModerateFeatures: GeoJSON.Feature[] = [
   makeFeature({ FLD_ZONE: "X500" }),
 ];
+
+export const fireMixedFeatures: GeoJSON.Feature[] = [
+  makePolygonFeature({ HAZ_CLASS: "Very High" }, [-122.29, 37.90, -122.27, 37.92]),
+  makePolygonFeature({ HAZ_CLASS: "Moderate" }, [-122.29, 37.90, -122.27, 37.92]),
+];
+
+export const cgsIdentifyResponse = {
+  results: [{
+    layerId: 0,
+    layerName: "Landslide Susceptiblity Classes",
+    attributes: { "Raster.Value": "7", "UniqueValue.Pixel Value": "7" },
+  }],
+};
 
 export const emptyFeatures: GeoJSON.Feature[] = [];

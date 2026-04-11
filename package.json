@@ -11,6 +11,11 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@turf/boolean-point-in-polygon": "^7.3.4",
+    "@turf/buffer": "^7.3.4",
+    "@turf/point-to-line-distance": "^7.3.4",
+    "@turf/simplify": "^7.3.4",
+    "@turf/union": "^7.3.4",
     "mapbox-gl": "^3.18.1",
     "next": "16.1.6",
     "ngeohash": "^0.6.3",

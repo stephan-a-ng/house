@@ -21,6 +21,7 @@ export async function geocodeAddress(
   const data = await log.time("Census API request", async () => {
     const response = await fetchFn(`${CENSUS_GEOCODER_URL}?${params}`, {
       signal: AbortSignal.timeout(10000),
+      cache: "no-store",
     });
 
     if (!response.ok) {
